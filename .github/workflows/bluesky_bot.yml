@@ -3,10 +3,14 @@ name: Bluesky Crime News Bot
 on:
   schedule:
     - cron: "*/10 * * * *"
-  workflow_dispatch: # Agar bisa dites manual lewat tombol "Run workflow"
+  workflow_dispatch:
 
 permissions:
-  contents: write # Diperlukan untuk commit posted.json
+  contents: write
+
+concurrency:
+  group: bluesky-crime-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -29,10 +33,12 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
           BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
+          MAX_AGE_HOURS: "3"
         run: python bot.py
 
       - name: Commit posted.json
         run: |
+          git pull --rebase origin main || true
           if [ -n "$(git status --porcelain posted.json)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
