@@ -13,7 +13,8 @@ from google.genai import errors, types
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
 MAX_HISTORY = 300
-MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "6"))  # Batas umur berita (jam)
+MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "6"))
+MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme/karakter)
 
 DEFAULT_MODELS = [
     "gemini-2.5-flash",
@@ -47,20 +48,17 @@ SENSITIVE_REPLACEMENTS = [
 
 SYSTEM_INSTRUCTION = """
 Kamu adalah editor berita kriminal dan kepolisian Indonesia untuk Bluesky.
-Tugasmu: tulis ulang judul dan cuplikan singkat berita agar aman dari moderasi sosial media.
+Tugasmu: tulis ulang judul, cuplikan singkat, dan 1 kalimat narasi ajakan klik yang aman dari moderasi sosial media.
 Aturan wajib:
 1. Terapkan asas praduga tak bersalah (gunakan "diduga", "terduga pelaku", atau "ditetapkan tersangka").
-2. Ganti kata sensitif dengan istilah hukum/jurnalistik netral:
-   - pembunuhan -> tindak pidana penghilangan nyawa
-   - pemerkosaan/pencabulan -> dugaan tindak pidana kekerasan seksual (TPKS)
-   - narkoba/sabu/ganja -> narkotika / barang terlarang
-   - judol/judi online -> aktivitas perjudian daring ilegal
-   - begal/perampokan -> pencurian dengan kekerasan (curas)
+2. Ganti kata sensitif dengan istilah hukum/jurnalistik netral.
 3. Jangan sebut nama lengkap korban (terutama anak).
-4. RINGKASAN harus berupa konteks/ringkasan baru, TIDAK boleh mengulang judul atau nama media.
-5. Kembalikan HANYA format teks polos 2 baris berikut tanpa markdown atau tanda bintang:
-JUDUL: <judul aman maks 85 karakter>
-RINGKASAN: <cuplikan singkat 1 kalimat maks 120 karakter>
+4. RINGKASAN tidak boleh mengulang judul atau nama media.
+5. HOOK harus singkat, faktual, dan memicu pembaca klik (tanpa clickbait berlebihan).
+6. Kembalikan HANYA format teks polos 3 baris berikut tanpa markdown:
+JUDUL: <maks 80 karakter>
+RINGKASAN: <1 kalimat maks 95 karakter>
+HOOK: <ajakan klik maks 55 karakter>
 """.strip()
 
 
@@ -70,7 +68,6 @@ def clean_html(raw_text: str) -> str:
 
 
 def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
-    """Ambil cuplikan asli tanpa tag Google News & tanpa mengulang judul/sumber."""
     no_font = re.sub(r"<font[^>]*>.*?</font>", " ", raw_summary or "", flags=re.S | re.I)
     text = clean_html(no_font)
 
@@ -79,7 +76,11 @@ def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
 
     norm_text = re.sub(r"\W+", " ", text).strip().lower()
     norm_title = re.sub(r"\W+", " ", title).strip().lower()
-    if not norm_text or norm_text == norm_title or norm_title in norm_text and len(norm_text) < len(norm_title) + 25:
+    if (
+        not norm_text
+        or norm_text == norm_title
+        or (norm_title in norm_text and len(norm_text) < len(norm_title) + 25)
+    ):
         return ""
     return text
 
@@ -87,8 +88,7 @@ def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
 def parse_pub_timestamp(entry: dict) -> float:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed:
-        dt = datetime(*parsed[:6], tzinfo=timezone.utc)
-        return dt.timestamp()
+        return datetime(*parsed[:6], tzinfo=timezone.utc).timestamp()
     return 0.0
 
 
@@ -110,7 +110,7 @@ def save_posted(keys: list[str]) -> None:
         json.dump(keys[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
 
 
-def sanitize_fallback(news: dict) -> tuple[str, str]:
+def sanitize_fallback(news: dict) -> tuple[str, str, str]:
     title = news["title"]
     snippet = news["snippet"]
     for pattern, replacement in SENSITIVE_REPLACEMENTS:
@@ -118,12 +118,12 @@ def sanitize_fallback(news: dict) -> tuple[str, str]:
         snippet = re.sub(pattern, replacement, snippet, flags=re.IGNORECASE)
 
     if not snippet or snippet.lower() == title.lower():
-        snippet = f"Laporan perkembangan terkait {news['source']}."
-    return title[:85].strip(), snippet[:120].strip()
+        snippet = f"Pantauan {news['source']} terkait penanganan kasus."
+    hook = "Simak kronologi dan keterangan resminya."
+    return title[:80].strip(), snippet[:95].strip(), hook
 
 
 def get_latest_news(posted_keys: list[str]) -> dict | None:
-    """Ambil 1 berita paling baru yang belum pernah diposting & masih dalam MAX_AGE_HOURS."""
     posted_set = set(posted_keys)
     now_ts = datetime.now(timezone.utc).timestamp()
     max_age_sec = MAX_AGE_HOURS * 3600
@@ -184,7 +184,7 @@ def get_latest_news(posted_keys: list[str]) -> dict | None:
     return candidates[0]
 
 
-def rewrite_with_gemini(news: dict) -> tuple[str, str]:
+def rewrite_with_gemini(news: dict) -> tuple[str, str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return sanitize_fallback(news)
@@ -207,28 +207,31 @@ def rewrite_with_gemini(news: dict) -> tuple[str, str]:
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_INSTRUCTION,
-                        temperature=0.2,
-                        max_output_tokens=150,
+                        temperature=0.25,
+                        max_output_tokens=200,
                     ),
                 )
                 raw_output = (response.text or "").strip()
-                safe_title, safe_snippet = sanitize_fallback(news)
+                safe_title, safe_snippet, safe_hook = sanitize_fallback(news)
 
                 for line in raw_output.splitlines():
                     clean_line = line.strip()
                     if clean_line.startswith("JUDUL:"):
-                        parsed_title = clean_line.replace("JUDUL:", "", 1).strip()[:85]
-                        if parsed_title:
-                            safe_title = parsed_title
+                        val = clean_line.replace("JUDUL:", "", 1).strip()[:80]
+                        if val:
+                            safe_title = val
                     elif clean_line.startswith("RINGKASAN:"):
-                        parsed_snippet = clean_line.replace("RINGKASAN:", "", 1).strip()[:120]
-                        if parsed_snippet:
-                            safe_snippet = parsed_snippet
+                        val = clean_line.replace("RINGKASAN:", "", 1).strip()[:95]
+                        if val:
+                            safe_snippet = val
+                    elif clean_line.startswith("HOOK:"):
+                        val = clean_line.replace("HOOK:", "", 1).strip()[:55]
+                        if val:
+                            safe_hook = val
 
-                # Cegah ringkasan identik dengan judul
                 if safe_snippet.lower() == safe_title.lower():
-                    safe_snippet = f"Pantauan {news['source']} terkait kasus ini."
-                return safe_title, safe_snippet
+                    safe_snippet = f"Update {news['source']} terkait penanganan perkara."
+                return safe_title, safe_snippet, safe_hook
             except errors.APIError as exc:
                 status = getattr(exc, "code", None)
                 if status in (429, 500, 503, 504):
@@ -245,7 +248,48 @@ def rewrite_with_gemini(news: dict) -> tuple[str, str]:
     return sanitize_fallback(news)
 
 
-def post_to_bluesky(news: dict, safe_title: str, safe_snippet: str) -> None:
+def fit_bluesky_text(
+    title: str, snippet: str, hook: str, meta_line: str, link_label: str
+) -> str:
+    """Susun teks agar selalu <= 300 karakter/grapheme termasuk label link."""
+    reserve = len(link_label) + 2
+    max_body = MAX_BLUESKY_CHARS - reserve
+
+    def build(t: str, s: str, h: str) -> str:
+        blocks = [t.strip()]
+        if s.strip() and s.strip().lower() != t.strip().lower():
+            blocks.append(s.strip())
+        if h.strip():
+            blocks.append(h.strip())
+        blocks.append(meta_line.strip())
+        return "\n\n".join(blocks) + "\n"
+
+    text = build(title, snippet, hook)
+    if len(text) <= max_body:
+        return text
+
+    # Pangkas bertahap: hook -> snippet -> title
+    hook_trim = hook
+    snippet_trim = snippet
+    title_trim = title
+
+    for _ in range(120):
+        text = build(title_trim, snippet_trim, hook_trim)
+        if len(text) <= max_body:
+            return text
+        if len(hook_trim) > 20:
+            hook_trim = hook_trim[:-4].rstrip() + "..."
+        elif len(snippet_trim) > 25:
+            snippet_trim = snippet_trim[:-4].rstrip() + "..."
+        elif len(title_trim) > 30:
+            title_trim = title_trim[:-4].rstrip() + "..."
+        else:
+            break
+
+    return text[:max_body]
+
+
+def post_to_bluesky(news: dict, title: str, snippet: str, hook: str) -> None:
     handle = os.environ["BLUESKY_HANDLE"].strip().lstrip("@")
     password = os.environ["BLUESKY_APP_PASSWORD"].strip()
 
@@ -253,26 +297,11 @@ def post_to_bluesky(news: dict, safe_title: str, safe_snippet: str) -> None:
     profile = client.login(handle, password)
     print(f"Login Bluesky berhasil sebagai: {profile.handle} ({profile.did})")
 
-    link_label = "Baca Berita"
-    pub_short = news["pub_date"][:25] if news["pub_date"] else ""
+    link_label = "Baca selengkapnya"
+    pub_short = news["pub_date"][:16] if news["pub_date"] else ""
     meta_line = f"Sumber: {news['source']}" + (f" | {pub_short}" if pub_short else "")
 
-    parts = [safe_title.strip()]
-    if safe_snippet and safe_snippet.strip().lower() != safe_title.strip().lower():
-        parts.append(safe_snippet.strip())
-    parts.append(meta_line)
-
-    header = f"{parts[0]}\n\n"
-    footer = f"\n\n{parts[-1]}\n"
-    middle = parts[1] if len(parts) == 3 else ""
-
-    max_mid_len = 290 - len(header) - len(footer) - len(link_label)
-    if middle and max_mid_len > 20:
-        if len(middle) > max_mid_len:
-            middle = middle[: max_mid_len - 3].rstrip() + "..."
-        body_text = f"{header}{middle}{footer}"
-    else:
-        body_text = f"{header}{parts[-1]}\n"
+    body_text = fit_bluesky_text(title, snippet, hook, meta_line, link_label)
 
     text_builder = client_utils.TextBuilder()
     text_builder.text(body_text)
@@ -287,16 +316,15 @@ def post_to_bluesky(news: dict, safe_title: str, safe_snippet: str) -> None:
 def main() -> None:
     posted_keys = load_posted()
     news = get_latest_news(posted_keys)
-
     if not news:
         return
 
-    safe_title, safe_snippet = rewrite_with_gemini(news)
-    post_to_bluesky(news, safe_title, safe_snippet)
+    title, snippet, hook = rewrite_with_gemini(news)
+    post_to_bluesky(news, title, snippet, hook)
 
     posted_keys.extend([news["url"], news["key"]])
     save_posted(posted_keys)
-    print(f"Berhasil diposting: {safe_title} ({news['source']})")
+    print(f"Berhasil diposting: {title} ({news['source']})")
 
 
 if __name__ == "__main__":
