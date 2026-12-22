@@ -1,4 +1,4 @@
-name: Bluesky Crime News Bot
+name: Bluesky Crime News
 
 on:
   schedule:
@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -38,11 +40,26 @@ jobs:
 
       - name: Commit posted.json
         run: |
-          git pull --rebase origin main || true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
           if [ -n "$(git status --porcelain posted.json)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
             git add posted.json
             git commit -m "chore: update posted news log"
-            git push
+          fi
+
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main && break
+            echo "Retry rebase #$i..."
+            sleep 3
+          done
+
+          if [ -n "$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)" ] && [ "$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)" -gt 0 ]; then
+            for i in 1 2 3; do
+              git push origin main && exit 0
+              echo "Push ditolak, sync ulang #$i..."
+              git pull --rebase --autostash origin main || true
+              sleep 3
+            done
+            exit 1
           fi
