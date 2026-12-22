@@ -8,23 +8,15 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import feedparser
-from atproto import Client
+from atproto import Client, client_utils
 from bs4 import BeautifulSoup
-from google import genai
-from google.genai import errors, types
 
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
 MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
-MAX_BLUESKY_CHARS = 300
-
-DEFAULT_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-3.8-flash",
-]
+MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme/karakter)
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
@@ -50,17 +42,6 @@ SENSITIVE_REPLACEMENTS = [
     (r"\b(begal|perampokan)\b", "pencurian dengan kekerasan (curas)"),
 ]
 
-SYSTEM_INSTRUCTION = """
-Kamu adalah editor media berita kriminal & kepolisian Indonesia di Bluesky.
-Tulis 1 postingan bergaya editorial jurnalistik (ringkas, tajam, praduga tak bersalah, aman moderasi).
-Aturan:
-1. Ganti istilah sensitif dengan bahasa hukum/jurnalistik netral; jangan sebut nama lengkap korban (terutama anak).
-2. Jangan pakai awalan label seperti "JUDUL:", "RINGKASAN:", atau "HOOK:".
-3. Format HANYA 2 baris pendek:
-Baris 1: hook/judul singkat (maks 90 karakter)
-Baris 2: 1 kalimat konteks utama berdasarkan paragraf berita + ajakan baca singkat (maks 130 karakter)
-""".strip()
-
 
 def clean_html(raw_text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw_text or "")
@@ -70,23 +51,22 @@ def clean_html(raw_text: str) -> str:
 def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
     no_font = re.sub(r"<font[^>]*>.*?</font>", " ", raw_summary or "", flags=re.S | re.I)
     text = clean_html(no_font)
-
     if source and text.lower().endswith(source.lower()):
         text = text[: -len(source)].strip(" -|")
-
-    norm_text = re.sub(r"\W+", " ", text).strip().lower()
-    norm_title = re.sub(r"\W+", " ", title).strip().lower()
-    if (
-        not norm_text
-        or norm_text == norm_title
-        or (norm_title in norm_text and len(norm_text) < len(norm_title) + 25)
-    ):
+    if text.lower() == (title or "").lower():
         return ""
     return text
 
 
-def fetch_lead_paragraph(url: str, timeout: int = 5) -> str:
-    """Ambil paragraf utama dari URL berita; return '' jika gagal atau terblokir."""
+def sanitize_text(text: str) -> str:
+    out = text or ""
+    for pattern, replacement in SENSITIVE_REPLACEMENTS:
+        out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def fetch_first_two_paragraphs(url: str, timeout: int = 6) -> str:
+    """Ambil maksimal 2 paragraf utama pertama dari artikel; '' jika gagal."""
     try:
         req = urllib.request.Request(
             url,
@@ -105,19 +85,22 @@ def fetch_lead_paragraph(url: str, timeout: int = 5) -> str:
     try:
         soup = BeautifulSoup(html_bytes, "html.parser")
         container = soup.find("article") or soup.find("main") or soup
+        paragraphs: list[str] = []
         for p in container.find_all("p"):
-            text = re.sub(r"\s+", " ", p.get_text(" ", strip=True))
-            if len(text) < 80:
+            text = re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+            if len(text) < 40:
                 continue
             if any(
                 skip in text.lower()
-                for skip in ("copyright", "baca juga", "advertisement", "simak juga")
+                for skip in ("copyright", "baca juga", "advertisement", "simak juga", "cookie")
             ):
                 continue
-            return text[:350].strip()
+            paragraphs.append(text)
+            if len(paragraphs) == 2:
+                break
+        return "\n\n".join(paragraphs)
     except Exception:
         return ""
-    return ""
 
 
 def parse_pub_timestamp(entry: dict) -> float | None:
@@ -161,22 +144,6 @@ def load_posted() -> list[str]:
 def save_posted(keys_ordered: list[str]) -> None:
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
         json.dump(keys_ordered[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
-
-
-def sanitize_editorial_fallback(news: dict) -> tuple[str, str]:
-    title = news["title"]
-    snippet = news["snippet"]
-    for pattern, replacement in SENSITIVE_REPLACEMENTS:
-        title = re.sub(pattern, replacement, title, flags=re.IGNORECASE)
-        snippet = re.sub(pattern, replacement, snippet, flags=re.IGNORECASE)
-
-    lead = title.strip()[:90]
-    context = (
-        snippet.strip()
-        if snippet and snippet.lower() != title.lower()
-        else f"Pantauan {news['source']} terkait penanganan perkara. Simak selengkapnya."
-    )
-    return lead, context[:130].strip()
 
 
 def collect_fresh_news(posted_set: set[str]) -> list[dict]:
@@ -228,14 +195,12 @@ def collect_fresh_news(posted_set: set[str]) -> list[dict]:
                 continue
 
             seen_in_run.update(keys)
-            pub_date = clean_html(entry.get("published", ""))
             snippet = extract_clean_snippet(entry.get("summary", ""), title, source)
 
             candidates.append(
                 {
                     "title": title,
                     "source": source,
-                    "pub_date": pub_date,
                     "snippet": snippet,
                     "url": link,
                     "ts": ts,
@@ -254,81 +219,28 @@ def collect_fresh_news(posted_set: set[str]) -> list[dict]:
     return candidates
 
 
-def rewrite_with_gemini(news: dict) -> tuple[str, str]:
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return sanitize_editorial_fallback(news)
-
-    client = genai.Client(api_key=api_key)
-    env_models = os.environ.get("GEMINI_MODELS", "")
-    models = [m.strip() for m in env_models.split(",") if m.strip()] or DEFAULT_MODELS
-
-    prompt = (
-        f"Judul: {news['title']}\n"
-        f"Media: {news['source']}\n"
-        f"Paragraf/Cuplikan: {news['snippet'] or '(tidak ada)'}"
-    )
-
-    for model_name in models:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION,
-                        temperature=0.25,
-                        max_output_tokens=160,
-                    ),
-                )
-                lines = [
-                    re.sub(
-                        r"^(JUDUL|RINGKASAN|HOOK|TEKS)\s*:\s*",
-                        "",
-                        ln.strip(),
-                        flags=re.I,
-                    )
-                    for ln in (response.text or "").splitlines()
-                    if ln.strip()
-                ]
-                fallback_lead, fallback_ctx = sanitize_editorial_fallback(news)
-                lead = (lines[0] if len(lines) >= 1 else fallback_lead)[:90].strip()
-                ctx = (lines[1] if len(lines) >= 2 else fallback_ctx)[:130].strip()
-                return lead, ctx
-            except errors.APIError as exc:
-                status = getattr(exc, "code", None)
-                if status in (429, 500, 503, 504) and attempt == 0:
-                    time.sleep(2)
-                    continue
-                break
-            except Exception as exc:
-                print(f"Error pada {model_name}: {exc}", flush=True)
-                break
-
-    return sanitize_editorial_fallback(news)
+def trim_to_limit(text: str, limit: int) -> str:
+    clean = re.sub(r"[ \t]+", " ", (text or "").strip())
+    clean = re.sub(r"\n{3,}", "\n\n", clean)
+    if len(clean) <= limit:
+        return clean
+    if limit <= 1:
+        return clean[:limit]
+    cut = clean[: limit - 1].rsplit(" ", 1)[0].strip()
+    return (cut or clean[: limit - 1]).rstrip() + "…"
 
 
-def build_editorial_post_text(lead: str, context: str, source: str) -> str:
-    source_tag = f"({source})" if source else ""
-    combined = f"{lead}\n\n{context}"
-    if source_tag and len(combined) + len(source_tag) + 1 <= MAX_BLUESKY_CHARS:
-        combined = f"{combined} {source_tag}"
-    return combined[:MAX_BLUESKY_CHARS].strip()
+def post_to_bluesky(client: Client, news: dict, body_paragraphs: str) -> None:
+    url = news["url"]
+    # Sisakan ruang untuk pemisah "\n\n" + URL agar total <= 300 karakter
+    max_body_len = max(20, MAX_BLUESKY_CHARS - len(url) - 2)
+    body_text = trim_to_limit(sanitize_text(body_paragraphs), max_body_len)
 
+    builder = client_utils.TextBuilder()
+    builder.text(f"{body_text}\n\n")
+    builder.link(url, url)
 
-def post_to_bluesky(client: Client, news: dict, lead: str, context: str) -> None:
-    post_text = build_editorial_post_text(lead, context, news["source"])
-
-    embed_external = {
-        "$type": "app.bsky.embed.external",
-        "external": {
-            "uri": news["url"],
-            "title": news["title"][:120],
-            "description": (context or f"Laporan {news['source']}")[:240],
-        },
-    }
-
-    response = client.send_post(text=post_text, embed=embed_external)
+    response = client.send_post(builder)
     if not getattr(response, "uri", None):
         raise RuntimeError("Respons send_post Bluesky tidak mengembalikan URI.")
     print(f"Terkirim ({news['age_min']} menit lalu) | URI: {response.uri}", flush=True)
@@ -352,13 +264,11 @@ def main() -> None:
 
     posted_count = 0
     for news in fresh_news[:MAX_POSTS_PER_RUN]:
-        lead_web = fetch_lead_paragraph(news["url"])
-        if lead_web:
-            news["snippet"] = lead_web
-            print(f"Paragraf utama berhasil diambil ({len(lead_web)} char).", flush=True)
+        paragraphs = fetch_first_two_paragraphs(news["url"])
+        if not paragraphs:
+            paragraphs = news["snippet"] or news["title"]
 
-        lead, context = rewrite_with_gemini(news)
-        post_to_bluesky(client, news, lead, context)
+        post_to_bluesky(client, news, paragraphs)
 
         posted_list.extend(news["keys"])
         posted_set.update(news["keys"])
