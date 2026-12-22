@@ -133,7 +133,7 @@ def resolve_google_news_url(url: str) -> str:
     if callable(gnewsdecoder):
         try:
             decoded = gnewsdecoder(url, interval=1)
-            if isinstance(decoded, dict) and decoded.get("status") and decoded.get("decoded_url"):
+            if isinstance(decoded, dict) and (decoded.get("status") or decoded.get("success")) and decoded.get("decoded_url"):
                 resolved = str(decoded["decoded_url"]).strip()
                 print(f"[URL] Decode berhasil -> {resolved}", flush=True)
                 return resolved
