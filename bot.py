@@ -4,6 +4,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import feedparser
 from atproto import Client, client_utils
@@ -13,8 +14,8 @@ from google.genai import errors, types
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
 MAX_HISTORY = 1000
-MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "20"))  # Hanya 20 menit terakhir
-MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))  # Pengaman durasi & rate limit
+MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))  # Maksimal 1 jam (60 menit)
+MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
 MAX_BLUESKY_CHARS = 300
 
 DEFAULT_MODELS = [
@@ -87,97 +88,36 @@ def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
 
 
 def parse_pub_timestamp(entry: dict) -> float | None:
+    """Parse tanggal terbit secara ketat (UTC timestamp)."""
+    raw_date = entry.get("published") or entry.get("updated") or ""
+    if raw_date:
+        try:
+            dt = parsedate_to_datetime(raw_date)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).timestamp()
+        except Exception:
+            pass
+
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
-    if not parsed or len(parsed) < 6:
-        return None
-    try:
-        dt = datetime(*parsed[:6], tzinfo=timezone.utc)
-        return dt.timestamp()
-    except ValueError:
-        return None
+    if parsed and len(parsed) >= 6:
+        try:
+            dt = datetime(*parsed[:6], tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def title_fingerprint(title: str) -> str:
-    """Normalisasi judul agar berita sama dari beda feed/sumber terdeteksi duplikat."""
     t = (title or "").lower()
     t = re.sub(r"[^\w\s]", " ", t)
     tokens = [w for w in t.split() if len(w) > 2]
     return " ".join(tokens[:12])
 
 
-def load_posted() -> set[str]:
+def load_posted() -> list[str]:
     if not os.path.exists(POSTED_FILE):
-        return set()
+        return []
     with open(POSTED_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
-    if isinstance(data, list):
-        return {str(x) for x in data if x}
-    return set()
-
-
-def save_posted(keys_ordered: list[str]) -> None:
-    with open(POSTED_FILE, "w", encoding="utf-8") as f:
-        json.dump(keys_ordered[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
-
-
-def sanitize_fallback(news: dict) -> tuple[str, str, str]:
-    title = news["title"]
-    snippet = news["snippet"]
-    for pattern, replacement in SENSITIVE_REPLACEMENTS:
-        title = re.sub(pattern, replacement, title, flags=re.IGNORECASE)
-        snippet = re.sub(pattern, replacement, snippet, flags=re.IGNORECASE)
-
-    if not snippet or snippet.lower() == title.lower():
-        snippet = f"Pantauan {news['source']} terkait penanganan kasus."
-    hook = "Simak kronologi dan keterangan resminya."
-    return title[:80].strip(), snippet[:95].strip(), hook
-
-
-def collect_fresh_news(posted_set: set[str]) -> list[dict]:
-    """Ambil semua berita valid dalam MAX_AGE_MINUTES terakhir, diurutkan dari terbaru."""
-    now_ts = datetime.now(timezone.utc).timestamp()
-    max_age_sec = MAX_AGE_MINUTES * 60.0
-
-    seen_in_run: set[str] = set()
-    candidates: list[dict] = []
-    skipped_old = 0
-    skipped_no_date = 0
-    skipped_dup = 0
-
-    for idx, feed_url in enumerate(RSS_FEEDS, start=1):
-        feed = feedparser.parse(feed_url)
-        if getattr(feed, "bozo", False) and not feed.entries:
-            print(f"Peringatan RSS feed #{idx} gagal diparse.")
-            continue
-
-        for entry in feed.entries[:15]:
-            ts = parse_pub_timestamp(entry)
-            if ts is None:
-                skipped_no_date += 1
-                continue
-
-            age_sec = now_ts - ts
-            # Tolak berita lama (termasuk 2023) & tolak skew masa depan > 2 menit
-            if age_sec > max_age_sec or age_sec < -120:
-                skipped_old += 1
-                continue
-
-            link = (entry.get("link") or "").strip()
-            if not link:
-                continue
-
-            title = clean_html(entry.get("title", ""))
-            source_obj = entry.get("source")
-            source = (
-                source_obj.get("title", "Media Nasional")
-                if isinstance(source_obj, dict)
-                else "Media Nasional"
-            )
-            if source and title.endswith(f" - {source}"):
-                title = title[: -(len(source) + 3)].strip()
-
-            fp = title_fingerprint(title)
-            keys = [k for k in (f"url:{link}", f"fp:{fp}" if fp else "") if k]
-
-            if any(k in posted_set or k in seen_in_run for k in keys):
-                skipped_dup += 1
