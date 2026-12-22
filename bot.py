@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 import feedparser
 from atproto import Client, client_utils
@@ -11,7 +12,8 @@ from google.genai import errors, types
 
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
-MAX_HISTORY = 200  # Batasi ukuran file agar tetap ringan
+MAX_HISTORY = 300
+MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "6"))  # Batas umur berita (jam)
 
 DEFAULT_MODELS = [
     "gemini-2.5-flash",
@@ -21,15 +23,15 @@ DEFAULT_MODELS = [
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
-    "https://news.google.com/rss/search?q=(pembunuhan+OR+penganiayaan+OR+pengeroyokan+OR+penusukan+OR+penembakan+OR+begal+OR+perampokan)+(Polri+OR+Polda+OR+Polres)&hl=id&gl=ID&ceid=ID:id",
+    "https://news.google.com/rss/search?q=(pembunuhan+OR+penganiayaan+OR+pengeroyokan+OR+penusukan+OR+penembakan+OR+begal+OR+perampokan)+(Polri+OR+Polda+OR+Polres)+when:1d&hl=id&gl=ID&ceid=ID:id",
     # 2. Seksual & Perlindungan Anak
-    "https://news.google.com/rss/search?q=(pemerkosaan+OR+pencabulan+OR+%22kekerasan+seksual%22+OR+tpks+OR+%22eksploitasi+anak%22+OR+tppo)+(Polri+OR+Polda+OR+Polres)&hl=id&gl=ID&ceid=ID:id",
+    "https://news.google.com/rss/search?q=(pemerkosaan+OR+pencabulan+OR+%22kekerasan+seksual%22+OR+tpks+OR+%22eksploitasi+anak%22+OR+tppo)+(Polri+OR+Polda+OR+Polres)+when:1d&hl=id&gl=ID&ceid=ID:id",
     # 3. Harta Benda & Jalanan
-    "https://news.google.com/rss/search?q=(pencurian+OR+curanmor+OR+%22bobol+rumah%22+OR+penjambretan+OR+penipuan+OR+penggelapan)+(Polri+OR+Polda+OR+Polres)&hl=id&gl=ID&ceid=ID:id",
+    "https://news.google.com/rss/search?q=(pencurian+OR+curanmor+OR+%22bobol+rumah%22+OR+penjambretan+OR+penipuan+OR+penggelapan)+(Polri+OR+Polda+OR+Polres)+when:1d&hl=id&gl=ID&ceid=ID:id",
     # 4. Narkoba & Siber
-    "https://news.google.com/rss/search?q=(narkoba+OR+sabu+OR+ganja+OR+judol+OR+%22judi+online%22+OR+%22penipuan+online%22+OR+peretasan)+(Polri+OR+Bareskrim+OR+Polda)&hl=id&gl=ID&ceid=ID:id",
+    "https://news.google.com/rss/search?q=(narkoba+OR+sabu+OR+ganja+OR+judol+OR+%22judi+online%22+OR+%22penipuan+online%22+OR+peretasan)+(Polri+OR+Bareskrim+OR+Polda)+when:1d&hl=id&gl=ID&ceid=ID:id",
     # 5. Korupsi, Lingkungan & Penindakan Khusus
-    "https://news.google.com/rss/search?q=(korupsi+OR+%22ott+kpk%22+OR+%22pembalakan+liar%22+OR+%22tambang+ilegal%22+OR+%22senjata+api+ilegal%22+OR+terorisme+OR+%22densus+88%22)&hl=id&gl=ID&ceid=ID:id",
+    "https://news.google.com/rss/search?q=(korupsi+OR+%22ott+kpk%22+OR+%22pembalakan+liar%22+OR+%22tambang+ilegal%22+OR+%22senjata+api+ilegal%22+OR+terorisme+OR+%22densus+88%22)+when:1d&hl=id&gl=ID&ceid=ID:id",
 ]
 
 SENSITIVE_REPLACEMENTS = [
@@ -55,7 +57,8 @@ Aturan wajib:
    - judol/judi online -> aktivitas perjudian daring ilegal
    - begal/perampokan -> pencurian dengan kekerasan (curas)
 3. Jangan sebut nama lengkap korban (terutama anak).
-4. Kembalikan HANYA format teks polos 2 baris berikut tanpa markdown atau tanda bintang:
+4. RINGKASAN harus berupa konteks/ringkasan baru, TIDAK boleh mengulang judul atau nama media.
+5. Kembalikan HANYA format teks polos 2 baris berikut tanpa markdown atau tanda bintang:
 JUDUL: <judul aman maks 85 karakter>
 RINGKASAN: <cuplikan singkat 1 kalimat maks 120 karakter>
 """.strip()
@@ -66,6 +69,34 @@ def clean_html(raw_text: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
+def extract_clean_snippet(raw_summary: str, title: str, source: str) -> str:
+    """Ambil cuplikan asli tanpa tag Google News & tanpa mengulang judul/sumber."""
+    no_font = re.sub(r"<font[^>]*>.*?</font>", " ", raw_summary or "", flags=re.S | re.I)
+    text = clean_html(no_font)
+
+    if source and text.lower().endswith(source.lower()):
+        text = text[: -len(source)].strip(" -|")
+
+    norm_text = re.sub(r"\W+", " ", text).strip().lower()
+    norm_title = re.sub(r"\W+", " ", title).strip().lower()
+    if not norm_text or norm_text == norm_title or norm_title in norm_text and len(norm_text) < len(norm_title) + 25:
+        return ""
+    return text
+
+
+def parse_pub_timestamp(entry: dict) -> float:
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed:
+        dt = datetime(*parsed[:6], tzinfo=timezone.utc)
+        return dt.timestamp()
+    return 0.0
+
+
+def normalize_key(title: str, url: str) -> str:
+    clean_title = re.sub(r"\W+", "", (title or "").lower())
+    return clean_title[:80] or url
+
+
 def load_posted() -> list[str]:
     if not os.path.exists(POSTED_FILE):
         return []
@@ -74,24 +105,29 @@ def load_posted() -> list[str]:
     return data if isinstance(data, list) else []
 
 
-def save_posted(links: list[str]) -> None:
+def save_posted(keys: list[str]) -> None:
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
-        json.dump(links[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
+        json.dump(keys[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
 
 
 def sanitize_fallback(news: dict) -> tuple[str, str]:
     title = news["title"]
-    snippet = news["snippet"] or title
+    snippet = news["snippet"]
     for pattern, replacement in SENSITIVE_REPLACEMENTS:
         title = re.sub(pattern, replacement, title, flags=re.IGNORECASE)
         snippet = re.sub(pattern, replacement, snippet, flags=re.IGNORECASE)
+
+    if not snippet or snippet.lower() == title.lower():
+        snippet = f"Laporan perkembangan terkait {news['source']}."
     return title[:85].strip(), snippet[:120].strip()
 
 
-def get_latest_news(posted_links: list[str]) -> dict | None:
-    """Ambil 1 berita terbaru yang belum pernah diposting."""
-    posted_set = set(posted_links)
-    total_entries = 0
+def get_latest_news(posted_keys: list[str]) -> dict | None:
+    """Ambil 1 berita paling baru yang belum pernah diposting & masih dalam MAX_AGE_HOURS."""
+    posted_set = set(posted_keys)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    max_age_sec = MAX_AGE_HOURS * 3600
+    candidates: list[dict] = []
 
     for idx, feed_url in enumerate(RSS_FEEDS, start=1):
         feed = feedparser.parse(feed_url)
@@ -99,10 +135,9 @@ def get_latest_news(posted_links: list[str]) -> dict | None:
             print(f"Peringatan RSS feed #{idx} gagal diparse.")
             continue
 
-        total_entries += len(feed.entries)
-        for entry in feed.entries[:5]:
+        for entry in feed.entries[:10]:
             link = (entry.get("link") or "").strip()
-            if not link or link in posted_set:
+            if not link:
                 continue
 
             title = clean_html(entry.get("title", ""))
@@ -112,28 +147,46 @@ def get_latest_news(posted_links: list[str]) -> dict | None:
                 if isinstance(source_obj, dict)
                 else "Media Nasional"
             )
-            pub_date = clean_html(entry.get("published", ""))
-            snippet = clean_html(entry.get("summary", ""))
-
             if source and title.endswith(f" - {source}"):
                 title = title[: -(len(source) + 3)].strip()
 
-            return {
-                "title": title,
-                "source": source,
-                "pub_date": pub_date,
-                "snippet": snippet,
-                "url": link,
-            }
+            key = normalize_key(title, link)
+            if link in posted_set or key in posted_set:
+                continue
 
-    print(f"Total entri RSS terbaca: {total_entries}, riwayat tersimpan: {len(posted_set)}.")
-    return None
+            ts = parse_pub_timestamp(entry)
+            if ts and (now_ts - ts) > max_age_sec:
+                continue
+
+            pub_date = clean_html(entry.get("published", ""))
+            snippet = extract_clean_snippet(entry.get("summary", ""), title, source)
+
+            candidates.append(
+                {
+                    "title": title,
+                    "source": source,
+                    "pub_date": pub_date,
+                    "snippet": snippet,
+                    "url": link,
+                    "ts": ts,
+                    "key": key,
+                }
+            )
+
+    if not candidates:
+        print(
+            f"Tidak ada berita baru dalam {MAX_AGE_HOURS} jam terakhir "
+            f"(riwayat tersimpan: {len(posted_set)})."
+        )
+        return None
+
+    candidates.sort(key=lambda item: item["ts"], reverse=True)
+    return candidates[0]
 
 
 def rewrite_with_gemini(news: dict) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        print("GEMINI_API_KEY kosong; memakai sanitasi fallback.")
         return sanitize_fallback(news)
 
     client = genai.Client(api_key=api_key)
@@ -143,7 +196,7 @@ def rewrite_with_gemini(news: dict) -> tuple[str, str]:
     prompt = (
         f"Judul: {news['title']}\n"
         f"Media: {news['source']}\n"
-        f"Cuplikan: {news['snippet']}"
+        f"Cuplikan: {news['snippet'] or '(tidak ada cuplikan tambahan)'}"
     )
 
     for model_name in models:
@@ -172,6 +225,9 @@ def rewrite_with_gemini(news: dict) -> tuple[str, str]:
                         if parsed_snippet:
                             safe_snippet = parsed_snippet
 
+                # Cegah ringkasan identik dengan judul
+                if safe_snippet.lower() == safe_title.lower():
+                    safe_snippet = f"Pantauan {news['source']} terkait kasus ini."
                 return safe_title, safe_snippet
             except errors.APIError as exc:
                 status = getattr(exc, "code", None)
@@ -181,13 +237,11 @@ def rewrite_with_gemini(news: dict) -> tuple[str, str]:
                         continue
                     print(f"Model {model_name} gagal ({status}), coba model berikutnya...")
                     break
-                print(f"APIError pada {model_name} ({status}); memakai sanitasi fallback.")
                 return sanitize_fallback(news)
             except Exception as exc:
                 print(f"Error tak terduga pada {model_name}: {exc}")
                 break
 
-    print("Semua model Gemini sibuk; memakai sanitasi fallback.")
     return sanitize_fallback(news)
 
 
@@ -202,18 +256,23 @@ def post_to_bluesky(news: dict, safe_title: str, safe_snippet: str) -> None:
     link_label = "Baca Berita"
     pub_short = news["pub_date"][:25] if news["pub_date"] else ""
     meta_line = f"Sumber: {news['source']}" + (f" | {pub_short}" if pub_short else "")
-    header = f"{safe_title}\n\n"
-    footer = f"\n\n{meta_line}\n"
 
-    max_snippet_len = 290 - len(header) - len(footer) - len(link_label)
-    if max_snippet_len < 20:
-        snippet_final = ""
-    elif len(safe_snippet) > max_snippet_len:
-        snippet_final = safe_snippet[: max_snippet_len - 3].rstrip() + "..."
+    parts = [safe_title.strip()]
+    if safe_snippet and safe_snippet.strip().lower() != safe_title.strip().lower():
+        parts.append(safe_snippet.strip())
+    parts.append(meta_line)
+
+    header = f"{parts[0]}\n\n"
+    footer = f"\n\n{parts[-1]}\n"
+    middle = parts[1] if len(parts) == 3 else ""
+
+    max_mid_len = 290 - len(header) - len(footer) - len(link_label)
+    if middle and max_mid_len > 20:
+        if len(middle) > max_mid_len:
+            middle = middle[: max_mid_len - 3].rstrip() + "..."
+        body_text = f"{header}{middle}{footer}"
     else:
-        snippet_final = safe_snippet
-
-    body_text = f"{header}{snippet_final}{footer}"
+        body_text = f"{header}{parts[-1]}\n"
 
     text_builder = client_utils.TextBuilder()
     text_builder.text(body_text)
@@ -226,18 +285,17 @@ def post_to_bluesky(news: dict, safe_title: str, safe_snippet: str) -> None:
 
 
 def main() -> None:
-    posted_links = load_posted()
-    news = get_latest_news(posted_links)
+    posted_keys = load_posted()
+    news = get_latest_news(posted_keys)
 
     if not news:
-        print("Tidak ada berita baru.")
         return
 
     safe_title, safe_snippet = rewrite_with_gemini(news)
     post_to_bluesky(news, safe_title, safe_snippet)
 
-    posted_links.append(news["url"])
-    save_posted(posted_links)
+    posted_keys.extend([news["url"], news["key"]])
+    save_posted(posted_keys)
     print(f"Berhasil diposting: {safe_title} ({news['source']})")
 
 
