@@ -7,9 +7,10 @@ import unicodedata
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin
 
 import feedparser
-from atproto import Client, client_utils
+from atproto import Client, client_utils, models
 from bs4 import BeautifulSoup
 
 # === KONFIGURASI ===
@@ -18,6 +19,7 @@ MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
+MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
@@ -43,6 +45,24 @@ SENSITIVE_REPLACEMENTS = [
     (r"\b(begal|perampokan)\b", "pencurian dengan kekerasan (curas)"),
 ]
 
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
+IMAGE_SKIP_TOKENS = (
+    "logo",
+    "icon",
+    "avatar",
+    "sprite",
+    "placeholder",
+    "default",
+    "banner",
+    "svg",
+)
+
 
 def clean_html(raw_text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw_text or "")
@@ -66,42 +86,110 @@ def sanitize_text(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
-def fetch_first_two_paragraphs(url: str, timeout: int = 6) -> str:
-    """Ambil maksimal 2 paragraf utama pertama dari artikel; '' jika gagal."""
+def fetch_article_page(url: str, timeout: int = 6) -> tuple[str, str]:
+    """Ambil HTML dan final URL artikel; ('', url) jika gagal."""
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
-            },
-        )
+        req = urllib.request.Request(url, headers=BROWSER_HEADERS)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             html_bytes = resp.read()
+            final_url = resp.geturl() or url
     except Exception:
-        return ""
+        return "", url
 
     try:
-        soup = BeautifulSoup(html_bytes, "html.parser")
+        html_text = html_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return "", final_url
+    return html_text, final_url
+
+
+def extract_first_paragraph_from_html(html_text: str) -> str:
+    """Ambil paragraf pertama utuh dari HTML artikel; '' jika tidak ada."""
+    if not html_text:
+        return ""
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
         container = soup.find("article") or soup.find("main") or soup
-        paragraphs: list[str] = []
         for p in container.find_all("p"):
             text = re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
-            if len(text) < 40:
+            if len(text) < 50:
                 continue
             if any(
                 skip in text.lower()
-                for skip in ("copyright", "baca juga", "advertisement", "simak juga", "cookie")
+                for skip in (
+                    "copyright",
+                    "baca juga",
+                    "advertisement",
+                    "simak juga",
+                    "cookie",
+                )
             ):
                 continue
-            paragraphs.append(text)
-            if len(paragraphs) == 2:
-                break
-        return "\n\n".join(paragraphs)
+            return text
     except Exception:
         return ""
+    return ""
+
+
+def fetch_article_image(
+    html_text: str, final_url: str, timeout: int = 6
+) -> tuple[bytes, str] | None:
+    """Ambil gambar utama artikel (og:image / img) beserta mime type; None jika gagal."""
+    if not html_text:
+        return None
+
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+    except Exception:
+        return None
+
+    img_url = ""
+    og = soup.find("meta", property="og:image") or soup.find(
+        "meta", attrs={"name": "twitter:image"}
+    )
+    if og and og.get("content"):
+        candidate = og["content"].strip()
+        if not any(tok in candidate.lower() for tok in ("logo", "icon", "sprite", "svg")):
+            img_url = candidate
+
+    if not img_url:
+        container = soup.find("article") or soup.find("main") or soup
+        for img in container.find_all("img"):
+            src = (img.get("src") or img.get("data-src") or "").strip()
+            if not src or any(tok in src.lower() for tok in IMAGE_SKIP_TOKENS):
+                continue
+            img_url = src
+            break
+
+    if not img_url:
+        return None
+
+    img_url = urljoin(final_url, img_url)
+
+    try:
+        img_req = urllib.request.Request(
+            img_url, headers={**BROWSER_HEADERS, "Referer": final_url}
+        )
+        with urllib.request.urlopen(img_req, timeout=timeout) as img_resp:
+            content_type = (
+                (img_resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            )
+            img_bytes = img_resp.read(MAX_IMAGE_BYTES + 1)
+    except Exception:
+        return None
+
+    if len(img_bytes) == 0 or len(img_bytes) > MAX_IMAGE_BYTES:
+        return None
+
+    if content_type not in ("image/jpeg", "image/jpg", "image/png", "image/webp"):
+        if img_url.lower().endswith(".png"):
+            content_type = "image/png"
+        elif img_url.lower().endswith(".webp"):
+            content_type = "image/webp"
+        else:
+            content_type = "image/jpeg"
+
+    return img_bytes, content_type
 
 
 def parse_pub_timestamp(entry: dict) -> float | None:
@@ -135,8 +223,11 @@ def title_fingerprint(title: str) -> str:
 def load_posted() -> list[str]:
     if not os.path.exists(POSTED_FILE):
         return []
-    with open(POSTED_FILE, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(POSTED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
     if isinstance(data, list):
         return [str(x) for x in data if x]
     return []
@@ -249,7 +340,12 @@ def trim_to_grapheme_limit(text: str, limit: int) -> str:
     return (raw + "…") if raw else ""
 
 
-def post_to_bluesky(client: Client, news: dict, body_paragraphs: str) -> None:
+def post_to_bluesky(
+    client: Client,
+    news: dict,
+    body_paragraph: str,
+    image_data: tuple[bytes, str] | None,
+) -> None:
     url = news["url"]
     link_label = "Baca berita"
     separator = "\n\n"
@@ -260,7 +356,7 @@ def post_to_bluesky(client: Client, news: dict, body_paragraphs: str) -> None:
         - count_graphemes(link_label)
     )
     body_text = trim_to_grapheme_limit(
-        sanitize_text(body_paragraphs),
+        sanitize_text(body_paragraph),
         max(20, max_body_graphemes),
     )
 
@@ -280,12 +376,30 @@ def post_to_bluesky(client: Client, news: dict, body_paragraphs: str) -> None:
         builder.link(link_label, url)
         final_text = builder.build_text()
 
-    response = client.send_post(builder)
+    embed = None
+    has_image = False
+    if image_data:
+        img_bytes, _mime = image_data
+        try:
+            upload = client.upload_blob(img_bytes)
+            embed = models.AppBskyEmbedImages.Main(
+                images=[
+                    models.AppBskyEmbedImages.Image(
+                        alt=(news["title"] or "Gambar berita")[:200],
+                        image=upload.blob,
+                    )
+                ]
+            )
+            has_image = True
+        except Exception as exc:
+            print(f"Skip upload gambar: {exc}", flush=True)
+
+    response = client.send_post(builder, embed=embed)
     if not getattr(response, "uri", None):
         raise RuntimeError("Respons send_post Bluesky tidak mengembalikan URI.")
     print(
-        f"Terkirim ({news['age_min']} menit lalu, {count_graphemes(final_text)} grapheme) "
-        f"| URI: {response.uri}",
+        f"Terkirim ({news['age_min']} menit lalu, {count_graphemes(final_text)} grapheme, "
+        f"gambar={'ya' if has_image else 'tidak'}) | URI: {response.uri}",
         flush=True,
     )
 
@@ -309,12 +423,15 @@ def main() -> None:
     posted_count = 0
     failed_count = 0
     for news in fresh_news[:MAX_POSTS_PER_RUN]:
-        paragraphs = fetch_first_two_paragraphs(news["url"])
-        if not paragraphs:
-            paragraphs = news["snippet"] or news["title"]
+        html_text, final_url = fetch_article_page(news["url"])
+        paragraph = extract_first_paragraph_from_html(html_text)
+        if not paragraph:
+            paragraph = news["snippet"] or news["title"]
+
+        image_data = fetch_article_image(html_text, final_url)
 
         try:
-            post_to_bluesky(client, news, paragraphs)
+            post_to_bluesky(client, news, paragraph, image_data)
         except Exception as exc:
             failed_count += 1
             print(f"Gagal kirim item ({news['title'][:60]}): {exc}", flush=True)
