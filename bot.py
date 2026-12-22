@@ -31,7 +31,7 @@ MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
-MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky
+MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
 MIN_IMAGE_WIDTH = 300
 
 RSS_FEEDS = [
@@ -67,29 +67,26 @@ BROWSER_HEADERS = {
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
+IMAGE_HEADERS = {
+    "User-Agent": BROWSER_HEADERS["User-Agent"],
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# "amp" dihapus karena sering memblokir URL valid (timestamp, tampak, sampai, dll.)
 IMAGE_SKIP_TOKENS = (
     "logo",
-    "icon",
     "favicon",
     "avatar",
     "sprite",
     "placeholder",
-    "default",
     "og_default",
-    "share",
-    "social",
-    "banner",
-    "ads",
-    "advert",
-    "sponsor",
-    "widget",
-    "related",
-    "trending",
-    "amp",
     "pixel",
     "tracking",
     ".svg",
     "data:image",
+    "doubleclick",
+    "googlesyndication",
 )
 
 ARTICLE_CONTAINER_SELECTORS = [
@@ -128,7 +125,7 @@ def sanitize_text(text: str) -> str:
 
 
 def resolve_google_news_url(url: str) -> str:
-    """Coba ubah URL redirect Google News RSS menjadi URL artikel asli."""
+    """Ubah URL redirect Google News RSS menjadi URL artikel asli."""
     parsed = urlparse(url or "")
     if "news.google.com" not in parsed.netloc:
         return url
@@ -137,9 +134,14 @@ def resolve_google_news_url(url: str) -> str:
         try:
             decoded = gnewsdecoder(url, interval=1)
             if isinstance(decoded, dict) and decoded.get("status") and decoded.get("decoded_url"):
-                return str(decoded["decoded_url"]).strip()
-        except Exception:
-            pass
+                resolved = str(decoded["decoded_url"]).strip()
+                print(f"[URL] Decode berhasil -> {resolved}", flush=True)
+                return resolved
+            print(f"[URL] gnewsdecoder gagal: {decoded}", flush=True)
+        except Exception as exc:
+            print(f"[URL] Error gnewsdecoder: {exc}", flush=True)
+    else:
+        print("[URL] Peringatan: 'googlenewsdecoder' belum terpasang.", flush=True)
 
     # Fallback ringan untuk path /rss/articles/<base64>
     match = re.search(r"/articles/([A-Za-z0-9\-_]+)", parsed.path)
@@ -159,7 +161,7 @@ def resolve_google_news_url(url: str) -> str:
     return url
 
 
-def fetch_article_page(url: str, timeout: int = 8) -> tuple[str, str]:
+def fetch_article_page(url: str, timeout: int = 12) -> tuple[str, str]:
     """Ambil HTML dan final URL artikel; ('', url) jika gagal."""
     resolved_url = resolve_google_news_url(url)
     try:
@@ -167,7 +169,8 @@ def fetch_article_page(url: str, timeout: int = 8) -> tuple[str, str]:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             html_bytes = resp.read()
             final_url = resp.geturl() or resolved_url
-    except Exception:
+    except Exception as exc:
+        print(f"[HTML] Gagal mengambil {resolved_url}: {exc}", flush=True)
         return "", resolved_url
 
     try:
@@ -215,17 +218,73 @@ def extract_first_paragraph_from_html(html_text: str) -> str:
     return ""
 
 
+def _pick_largest_from_srcset(srcset: str) -> str:
+    if not srcset:
+        return ""
+    best_url = ""
+    best_score = -1
+    for part in srcset.split(","):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        url = tokens[0].strip()
+        if not url or url.startswith("data:image"):
+            continue
+        score = 0
+        if len(tokens) > 1:
+            num_match = re.search(r"(\d+)", tokens[1])
+            if num_match:
+                score = int(num_match.group(1))
+        if score >= best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
 def _pick_src_from_tag(tag) -> str:
     for attr in ("data-src", "data-lazy-src", "data-original", "src"):
         val = (tag.get(attr) or "").strip()
         if val and not val.startswith("data:image"):
             return val
-    srcset = (tag.get("srcset") or tag.get("data-srcset") or "").strip()
-    if srcset:
-        parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
+    for attr in ("data-srcset", "srcset"):
+        best = _pick_largest_from_srcset(tag.get(attr) or "")
+        if best:
+            return best
     return ""
+
+
+def _extract_json_ld_images(soup: BeautifulSoup) -> list[str]:
+    found: list[str] = []
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = (script.string or script.get_text() or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                img = node.get("image")
+                if isinstance(img, str) and img.startswith(("http", "//")):
+                    found.append(img.strip())
+                elif isinstance(img, dict) and isinstance(img.get("url"), str):
+                    found.append(img["url"].strip())
+                elif isinstance(img, list):
+                    for item in img:
+                        if isinstance(item, str) and item.startswith(("http", "//")):
+                            found.append(item.strip())
+                        elif isinstance(item, dict) and isinstance(item.get("url"), str):
+                            found.append(item["url"].strip())
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+    return found
 
 
 def _is_noisy_image_url(url: str) -> bool:
@@ -233,7 +292,31 @@ def _is_noisy_image_url(url: str) -> bool:
     return any(tok in low for tok in IMAGE_SKIP_TOKENS)
 
 
-def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, str] | None:
+def _download_image_bytes(img_url: str, page_url: str, timeout: int = 12) -> tuple[bytes, str] | None:
+    """Coba download gambar dengan Referer halaman, lalu fallback tanpa Referer."""
+    header_variants = [
+        {**IMAGE_HEADERS, "Referer": page_url},
+        {**IMAGE_HEADERS},
+    ]
+    for headers in header_variants:
+        try:
+            req = urllib.request.Request(img_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                content_type = (
+                    (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                )
+                if content_type and not content_type.startswith("image/"):
+                    print(f"[IMG] Bukan image ({content_type}): {img_url}", flush=True)
+                    return None
+                raw_bytes = resp.read(MAX_IMAGE_BYTES * 6)
+                if raw_bytes:
+                    return raw_bytes, content_type
+        except Exception as exc:
+            print(f"[IMG] Gagal download {img_url} ({exc})", flush=True)
+    return None
+
+
+def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, str, int, int] | None:
     """Validasi dimensi/rasio & kompres jika perlu agar sesuai batas Bluesky."""
     if not img_bytes:
         return None
@@ -244,9 +327,11 @@ def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, st
                 im.load()
                 width, height = im.size
                 if width < MIN_IMAGE_WIDTH or height < 150:
+                    print(f"[IMG] Skip resolusi terlalu kecil ({width}x{height})", flush=True)
                     return None
                 ratio = width / max(height, 1)
-                if ratio > 3.2 or ratio < 0.35:
+                if ratio > 3.5 or ratio < 0.30:
+                    print(f"[IMG] Skip rasio ekstrem ({width}x{height})", flush=True)
                     return None
 
                 if im.mode in ("RGBA", "LA", "P"):
@@ -262,44 +347,78 @@ def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, st
                 if width > 1600:
                     new_h = max(1, int(height * (1600 / width)))
                     im = im.resize((1600, new_h), Image.Resampling.LANCZOS)
+                    width, height = im.size
 
-                for quality in (85, 75, 65, 55):
+                for quality in (85, 75, 65, 55, 45):
                     buf = io.BytesIO()
                     im.save(buf, format="JPEG", quality=quality, optimize=True)
                     data = buf.getvalue()
                     if len(data) <= MAX_IMAGE_BYTES:
-                        return data, "image/jpeg"
+                        return data, "image/jpeg", width, height
+                print("[IMG] Gagal kompres di bawah batas byte Bluesky.", flush=True)
                 return None
-        except Exception:
+        except Exception as exc:
+            print(f"[IMG] Gagal proses Pillow: {exc}", flush=True)
             return None
 
     if len(img_bytes) > MAX_IMAGE_BYTES:
+        print(f"[IMG] File terlalu besar ({len(img_bytes)} bytes) & Pillow tidak tersedia.", flush=True)
         return None
     mime = content_type if content_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
-    return img_bytes, mime
+    return img_bytes, mime, 0, 0
 
 
 def fetch_article_image(
-    html_text: str, final_url: str, title: str = "", timeout: int = 8
-) -> tuple[bytes, str] | None:
-    """Ambil gambar utama yang paling sesuai dengan artikel; None jika gagal/tidak valid."""
-    if not html_text or "news.google.com" in urlparse(final_url).netloc:
+    html_text: str, final_url: str, title: str = "", timeout: int = 12
+) -> tuple[bytes, str, int, int] | None:
+    """Ambil gambar utama artikel (og:image -> JSON-LD -> <img> artikel)."""
+    if not html_text:
+        print("[IMG] HTML kosong.", flush=True)
+        return None
+    if "news.google.com" in urlparse(final_url).netloc:
+        print(f"[IMG] Masih di domain Google News, tidak bisa ambil gambar: {final_url}", flush=True)
         return None
 
     try:
         soup = BeautifulSoup(html_text, "html.parser")
-    except Exception:
+    except Exception as exc:
+        print(f"[IMG] Gagal parse HTML: {exc}", flush=True)
         return None
 
-    title_tokens = {
-        w for w in re.findall(r"[a-z0-9]{4,}", (title or "").lower())
-        if w not in ("yang", "dari", "dan", "untuk", "dengan", "atas", "kasus", "polisi", "polres", "polda")
-    }
-
     candidates: list[tuple[int, str]] = []
-    container = find_article_container(soup)
 
-    # 1. Prioritaskan <img> di dalam konten artikel
+    # 1. Prioritas tertinggi: meta og:image / twitter:image
+    meta_specs = [
+        ("property", "og:image:secure_url", 130),
+        ("property", "og:image", 125),
+        ("name", "twitter:image:src", 120),
+        ("name", "twitter:image", 118),
+        ("itemprop", "image", 115),
+    ]
+    for attr_name, attr_val, base_score in meta_specs:
+        meta = soup.find("meta", attrs={attr_name: attr_val})
+        if meta and meta.get("content"):
+            abs_url = urljoin(final_url, meta["content"].strip())
+            if not _is_noisy_image_url(abs_url):
+                candidates.append((base_score, abs_url))
+
+    # 2. Prioritas kedua: JSON-LD NewsArticle.image
+    for idx, raw_url in enumerate(_extract_json_ld_images(soup)[:5]):
+        abs_url = urljoin(final_url, raw_url)
+        if not _is_noisy_image_url(abs_url):
+            candidates.append((110 - idx, abs_url))
+
+    # 3. Prioritas ketiga: <picture><source> & <img> di dalam konten artikel
+    container = find_article_container(soup)
+    for source_tag in container.find_all("source")[:6]:
+        if source_tag.find_parent(["aside", "nav", "footer", "header"]):
+            continue
+        best = _pick_largest_from_srcset(source_tag.get("srcset") or source_tag.get("data-srcset") or "")
+        if best:
+            abs_url = urljoin(final_url, best)
+            if not _is_noisy_image_url(abs_url):
+                candidates.append((95, abs_url))
+
     for idx, img in enumerate(container.find_all("img")[:12]):
         if img.find_parent(["aside", "nav", "footer", "header"]):
             continue
@@ -310,34 +429,23 @@ def fetch_article_image(
         if _is_noisy_image_url(abs_url):
             continue
 
-        score = 100 - idx * 5
+        score = 90 - idx * 4
         alt = (img.get("alt") or "").lower()
-        if any(tok in alt for tok in ("ilustrasi", "dok", "arsip", "logo", "iklan")):
-            score -= 25
-        if title_tokens and any(tok in abs_url.lower() or tok in alt for tok in title_tokens):
-            score += 30
-
+        if any(tok in alt for tok in ("logo", "iklan", "banner")):
+            score -= 40
         try:
             w = int(re.sub(r"\D", "", str(img.get("width") or "")))
-            if w >= 400:
-                score += 20
+            if w >= 500:
+                score += 15
             elif 0 < w < MIN_IMAGE_WIDTH:
                 score -= 60
         except Exception:
             pass
-
         candidates.append((score, abs_url))
 
-    # 2. Fallback ke og:image / twitter:image bila belum ada kandidat kuat
-    for attr_name, attr_val in (("property", "og:image"), ("name", "twitter:image")):
-        meta = soup.find("meta", attrs={attr_name: attr_val})
-        if meta and meta.get("content"):
-            abs_url = urljoin(final_url, meta["content"].strip())
-            if not _is_noisy_image_url(abs_url):
-                score = 75
-                if title_tokens and any(tok in abs_url.lower() for tok in title_tokens):
-                    score += 20
-                candidates.append((score, abs_url))
+    if not candidates:
+        print(f"[IMG] Tidak ada kandidat gambar di {final_url}", flush=True)
+        return None
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     seen_urls: set[str] = set()
@@ -347,24 +455,16 @@ def fetch_article_image(
             continue
         seen_urls.add(img_url)
 
-        try:
-            img_req = urllib.request.Request(
-                img_url, headers={**BROWSER_HEADERS, "Referer": final_url}
-            )
-            with urllib.request.urlopen(img_req, timeout=timeout) as img_resp:
-                content_type = (
-                    (img_resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                )
-                if content_type and not content_type.startswith("image/"):
-                    continue
-                raw_bytes = img_resp.read(MAX_IMAGE_BYTES * 5)
-        except Exception:
+        downloaded = _download_image_bytes(img_url, final_url, timeout=timeout)
+        if not downloaded:
             continue
-
+        raw_bytes, content_type = downloaded
         prepared = _prepare_image_bytes(raw_bytes, content_type)
         if prepared is not None:
+            print(f"[IMG] Berhasil ambil gambar: {img_url}", flush=True)
             return prepared
 
+    print(f"[IMG] Semua kandidat gambar gagal diunduh/divalidasi untuk {final_url}", flush=True)
     return None
 
 
@@ -521,7 +621,7 @@ def post_to_bluesky(
     news: dict,
     target_url: str,
     body_paragraph: str,
-    image_data: tuple[bytes, str] | None,
+    image_data: tuple[bytes, str, int, int] | None,
 ) -> None:
     link_label = "Baca berita"
     separator = "\n\n"
@@ -555,20 +655,26 @@ def post_to_bluesky(
     embed = None
     has_image = False
     if image_data:
-        img_bytes, _mime = image_data
+        img_bytes, _mime, width, height = image_data
         try:
             upload = client.upload_blob(img_bytes)
+            aspect = (
+                models.AppBskyEmbedDefs.AspectRatio(width=width, height=height)
+                if width > 0 and height > 0
+                else None
+            )
             embed = models.AppBskyEmbedImages.Main(
                 images=[
                     models.AppBskyEmbedImages.Image(
                         alt=(news["title"] or "Gambar berita")[:200],
                         image=upload.blob,
+                        aspect_ratio=aspect,
                     )
                 ]
             )
             has_image = True
         except Exception as exc:
-            print(f"Skip upload gambar: {exc}", flush=True)
+            print(f"[BSKY] Skip upload gambar: {exc}", flush=True)
 
     response = client.send_post(builder, embed=embed)
     if not getattr(response, "uri", None):
