@@ -1,4 +1,5 @@
 feedparser
 atproto
-google-genai
 beautifulsoup4
+Pillow
+googlenewsdecoder
