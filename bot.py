@@ -37,6 +37,7 @@ POSTED_FILE = "posted.json"
 MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
+POST_DELAY_SECONDS = int(os.environ.get("POST_DELAY_SECONDS", "300"))  # 300 detik = 5 menit
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
 MAX_THREADS_CHARS = 500  # Batas resmi Threads
 MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
@@ -832,9 +833,10 @@ def main() -> None:
     profile = client.login(handle, password)
     print(f"Login Bluesky berhasil sebagai: {profile.handle}", flush=True)
 
+    batch = fresh_news[:MAX_POSTS_PER_RUN]
     posted_count = 0
     failed_count = 0
-    for news in fresh_news[:MAX_POSTS_PER_RUN]:
+    for idx, news in enumerate(batch):
         html_text, final_url = fetch_article_page(news["url"])
         paragraph = extract_first_paragraph_from_html(html_text)
         if not paragraph:
@@ -857,7 +859,14 @@ def main() -> None:
         posted_list.extend(news["keys"])
         posted_set.update(news["keys"])
         posted_count += 1
-        time.sleep(1.5)
+
+        # Beri jeda 5 menit sebelum posting berikutnya (kecuali di berita terakhir)
+        if idx < len(batch) - 1 and POST_DELAY_SECONDS > 0:
+            print(
+                f"Menunggu {POST_DELAY_SECONDS} detik ({POST_DELAY_SECONDS // 60} menit) sebelum posting berikutnya...",
+                flush=True,
+            )
+            time.sleep(POST_DELAY_SECONDS)
 
     save_posted(posted_list)
     print(
