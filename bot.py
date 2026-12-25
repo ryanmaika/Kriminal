@@ -30,7 +30,11 @@ except Exception:
 try:
     from threads_api.src.threads_api import ThreadsAPI  # type: ignore
 except Exception:
-    ThreadsAPI = None
+    try:
+        from threads_api import ThreadsAPI  # type: ignore
+    except Exception as _threads_err:
+        print(f"[THREADS] Gagal import library: {_threads_err}", flush=True)
+        ThreadsAPI = None
 
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
