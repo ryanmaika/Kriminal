@@ -28,7 +28,10 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps git+https://github.com/Danie1/threads-api.git
 
       - name: Run bot
         env:
