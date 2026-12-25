@@ -3,3 +3,5 @@ atproto
 beautifulsoup4
 Pillow
 googlenewsdecoder
+requests
+threads-api
