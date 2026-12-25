@@ -123,6 +123,23 @@ def sanitize_text(text: str) -> str:
         out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", out).strip()
 
+def fetch_article_html(url):
+    # Lewati link redirect Google News agar tidak kena 429
+    if "news.google.com/rss/articles" in url or "google.com/sorry" in url:
+        print(f"[Skip HTML] Link redirect Google, langsung pakai data RSS: {url}")
+        return ""
+
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if r.status_code == 429:
+            print(f"[Skip HTML] Kena rate-limit 429 dari web: {url}")
+            return ""
+        r.raise_for_status()
+        return r.text
+    except Exception as e:
+        print(f"[HTML] Gagal mengambil {url}: {e}")
+        return ""
+
 
 def resolve_google_news_url(url: str) -> str:
     """Ubah URL redirect Google News RSS menjadi URL artikel asli."""
