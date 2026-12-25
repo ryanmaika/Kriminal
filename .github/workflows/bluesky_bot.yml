@@ -1,4 +1,4 @@
-name: Kriminal
+name: Bluesky Kriminal
 
 on:
   schedule:
@@ -28,9 +28,7 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          python -c "import threads_api; print(dir(threads_api))"
+        run: pip install -r requirements.txt
 
       - name: Run bot
         env:
@@ -42,8 +40,8 @@ jobs:
           THREADS_USERNAME: ${{ secrets.THREADS_USERNAME }}
           THREADS_PASSWORD: ${{ secrets.THREADS_PASSWORD }}
           MAX_AGE_MINUTES: "60"
-          MAX_POSTS_PER_RUN: "6"
-          POST_DELAY_SECONDS: "300"
+          MAX_POSTS_PER_RUN: "10"
+          POST_DELAY_SECONDS: "0"
         run: python bot.py
 
       - name: Commit posted.json
