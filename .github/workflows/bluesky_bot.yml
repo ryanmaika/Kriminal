@@ -32,9 +32,8 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
           pip install --no-deps git+https://github.com/Danie1/threads-api.git
-          python -c "import threads_api, inspect; print('DIR:', dir(threads_api)); print('FILE:', threads_api.__file__)"
-          python -c "from threads_api.src.threads_api import ThreadsAPI; print('SRC IMPORT OK')" || trueapi.git
           pip install aiohttp cryptography pydantic python-dotenv
+          python -c "from threads_api.src.threads_api import ThreadsAPI; print('THREADS IMPORT OK')"
 
       - name: Run bot
         env:
