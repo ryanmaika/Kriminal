@@ -32,6 +32,7 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
           pip install --no-deps git+https://github.com/Danie1/threads-api.git
+          python -c "from threads_api.src.threads_api import ThreadsAPI; print('IMPORT OK')" || true
 
       - name: Run bot
         env:
