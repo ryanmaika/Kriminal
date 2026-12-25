@@ -1,9 +1,6 @@
 feedparser
-atproto
+atproto>=0.0.55
 beautifulsoup4
 Pillow
 googlenewsdecoder
 requests
-multiformats==0.3.1
-multiformats-config==0.3.1
-git+https://github.com/Danie1/threads-api.git
