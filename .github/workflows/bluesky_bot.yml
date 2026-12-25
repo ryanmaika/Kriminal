@@ -28,7 +28,9 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          python -c "import threads_api; print(dir(threads_api))"
 
       - name: Run bot
         env:
