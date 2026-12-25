@@ -28,20 +28,8 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install --no-deps git+https://github.com/Danie1/threads-api.git
-          pip install aiohttp cryptography pydantic python-dotenv colorama pytz pycryptodomex PySocks "curl_cffi>=0.15.0"
-          pip install --no-deps instagrapi
-          python -c '
-          import pathlib, re, threads_api
-          p = pathlib.Path(threads_api.__file__).parent / "src" / "types.py"
-          t = p.read_text()
-          t = re.sub(r"^(\s+)_([a-zA-Z0-9_]+):", r"\1\2:", t, flags=re.M)
-          p.write_text(t)
-          '
-          python -c "from threads_api.src.threads_api import ThreadsAPI; print('THREADS IMPORT OK')"
+        run: pip install -r requirements.txt
+
       - name: Run bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -49,8 +37,8 @@ jobs:
           BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-          THREADS_USERNAME: ${{ secrets.THREADS_USERNAME }}
-          THREADS_PASSWORD: ${{ secrets.THREADS_PASSWORD }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
           MAX_AGE_MINUTES: "60"
           MAX_POSTS_PER_RUN: "10"
           POST_DELAY_SECONDS: "0"
