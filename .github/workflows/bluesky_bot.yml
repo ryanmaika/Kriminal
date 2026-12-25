@@ -40,6 +40,8 @@ jobs:
           THREADS_USERNAME: ${{ secrets.THREADS_USERNAME }}
           THREADS_PASSWORD: ${{ secrets.THREADS_PASSWORD }}
           MAX_AGE_MINUTES: "60"
+          MAX_POSTS_PER_RUN: "6"
+          POST_DELAY_SECONDS: "300"
         run: python bot.py
 
       - name: Commit posted.json
