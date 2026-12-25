@@ -34,6 +34,13 @@ jobs:
           pip install --no-deps git+https://github.com/Danie1/threads-api.git
           pip install aiohttp cryptography pydantic python-dotenv colorama pytz pycryptodomex PySocks
           pip install --no-deps instagrapi
+          python -c '
+          import pathlib, re, threads_api
+          p = pathlib.Path(threads_api.__file__).parent / "src" / "types.py"
+          t = p.read_text()
+          t = re.sub(r"^(\s+)_([a-zA-Z0-9_]+):", r"\1\2:", t, flags=re.M)
+          p.write_text(t)
+          '
           python -c "from threads_api.src.threads_api import ThreadsAPI; print('THREADS IMPORT OK')"
       - name: Run bot
         env:
