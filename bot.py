@@ -29,11 +29,12 @@ except Exception:
 
 try:
     from threads_api.src.threads_api import ThreadsAPI  # type: ignore
-except Exception:
+except Exception as _e1:
+    print(f"[THREADS] Import #1 gagal: {_e1}", flush=True)
     try:
         from threads_api import ThreadsAPI  # type: ignore
-    except Exception as _threads_err:
-        print(f"[THREADS] Gagal import library: {_threads_err}", flush=True)
+    except Exception as _e2:
+        print(f"[THREADS] Import #2 gagal: {_e2}", flush=True)
         ThreadsAPI = None
 
 # === KONFIGURASI ===
