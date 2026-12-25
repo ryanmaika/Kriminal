@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import html
 import io
@@ -12,6 +13,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlparse
 
 import feedparser
+import requests
 from atproto import Client, client_utils, models
 from bs4 import BeautifulSoup
 
@@ -25,14 +27,27 @@ try:
 except Exception:
     gnewsdecoder = None
 
+try:
+    from threads_api.src.threads_api import ThreadsAPI  # type: ignore
+except Exception:
+    ThreadsAPI = None
+
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
 MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
+MAX_THREADS_CHARS = 500  # Batas resmi Threads
 MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
 MIN_IMAGE_WIDTH = 300
+
+# === KONFIGURASI FACEBOOK PAGE & THREADS ===
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "").strip()
+FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
+THREADS_USERNAME = os.environ.get("THREADS_USERNAME", "").strip()
+THREADS_PASSWORD = os.environ.get("THREADS_PASSWORD", "").strip()
+THREADS_TOKEN_PATH = "threads_token.json"
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
@@ -122,6 +137,7 @@ def sanitize_text(text: str) -> str:
     for pattern, replacement in SENSITIVE_REPLACEMENTS:
         out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", out).strip()
+
 
 def fetch_article_html(url):
     # Lewati link redirect Google News agar tidak kena 429
@@ -703,6 +719,103 @@ def post_to_bluesky(
     )
 
 
+def post_to_facebook_page(
+    news: dict,
+    target_url: str,
+    body_paragraph: str,
+    image_data: tuple[bytes, str, int, int] | None,
+) -> None:
+    """Posting berita ke Facebook Page via Graph API resmi."""
+    if not FB_PAGE_ID or not FB_PAGE_TOKEN:
+        print("[FB] Skip: FB_PAGE_ID atau FB_PAGE_TOKEN belum diset.", flush=True)
+        return
+
+    body_text = sanitize_text(body_paragraph)
+    caption = f"{body_text}\n\nBaca berita: {target_url}"
+
+    try:
+        if image_data:
+            img_bytes, mime, _w, _h = image_data
+            url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
+            res = requests.post(
+                url,
+                data={"caption": caption, "access_token": FB_PAGE_TOKEN},
+                files={"source": ("news.jpg", img_bytes, mime or "image/jpeg")},
+                timeout=30,
+            )
+        else:
+            url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/feed"
+            res = requests.post(
+                url,
+                data={"message": caption, "link": target_url, "access_token": FB_PAGE_TOKEN},
+                timeout=30,
+            )
+
+        res.raise_for_status()
+        post_id = res.json().get("id") or res.json().get("post_id")
+        print(f"[FB] Terkirim ke Facebook Page | ID: {post_id}", flush=True)
+    except Exception as exc:
+        print(f"[FB] Gagal kirim ke Facebook Page ({news['title'][:50]}): {exc}", flush=True)
+
+
+async def _post_threads_async(
+    caption: str,
+    image_path: str | None = None,
+) -> None:
+    api = ThreadsAPI()
+    try:
+        await api.login(
+            username=THREADS_USERNAME,
+            password=THREADS_PASSWORD,
+            cached_token_path=THREADS_TOKEN_PATH,
+        )
+        if image_path and os.path.exists(image_path):
+            await api.post(caption=caption, image_path=image_path)
+        else:
+            await api.post(caption=caption)
+    finally:
+        await api.close_gracefully()
+
+
+def post_to_threads(
+    news: dict,
+    target_url: str,
+    body_paragraph: str,
+    image_data: tuple[bytes, str, int, int] | None,
+) -> None:
+    """Posting berita ke Threads via library unofficial GitHub."""
+    if ThreadsAPI is None:
+        print("[THREADS] Skip: library 'threads-api' belum terpasang.", flush=True)
+        return
+    if not THREADS_USERNAME or not THREADS_PASSWORD:
+        print("[THREADS] Skip: THREADS_USERNAME atau THREADS_PASSWORD belum diset.", flush=True)
+        return
+
+    link_suffix = f"\n\nBaca berita: {target_url}"
+    max_body = max(20, MAX_THREADS_CHARS - len(link_suffix))
+    body_text = trim_to_grapheme_limit(sanitize_text(body_paragraph), max_body)
+    caption = f"{body_text}{link_suffix}"
+
+    temp_image_path = None
+    try:
+        if image_data:
+            img_bytes, _mime, _w, _h = image_data
+            temp_image_path = "temp_threads_img.jpg"
+            with open(temp_image_path, "wb") as f:
+                f.write(img_bytes)
+
+        asyncio.run(_post_threads_async(caption, temp_image_path))
+        print(f"[THREADS] Terkirim | Judul: {news['title'][:50]}", flush=True)
+    except Exception as exc:
+        print(f"[THREADS] Gagal kirim ({news['title'][:50]}): {exc}", flush=True)
+    finally:
+        if temp_image_path and os.path.exists(temp_image_path):
+            try:
+                os.remove(temp_image_path)
+            except Exception:
+                pass
+
+
 def main() -> None:
     print("START bot.py", flush=True)
     posted_list = load_posted()
@@ -736,6 +849,10 @@ def main() -> None:
             failed_count += 1
             print(f"Gagal kirim item ({news['title'][:60]}): {exc}", flush=True)
             continue
+
+        # Cross-post ke Facebook Page & Threads (tidak menggagalkan Bluesky jika error)
+        post_to_facebook_page(news, target_url, paragraph, image_data)
+        post_to_threads(news, target_url, paragraph, image_data)
 
         posted_list.extend(news["keys"])
         posted_set.update(news["keys"])
