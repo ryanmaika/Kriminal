@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import html
 import io
@@ -27,33 +26,22 @@ try:
 except Exception:
     gnewsdecoder = None
 
-try:
-    from threads_api.src.threads_api import ThreadsAPI  # type: ignore
-except Exception as _e1:
-    print(f"[THREADS] Import #1 gagal: {_e1}", flush=True)
-    try:
-        from threads_api import ThreadsAPI  # type: ignore
-    except Exception as _e2:
-        print(f"[THREADS] Import #2 gagal: {_e2}", flush=True)
-        ThreadsAPI = None
-
 # === KONFIGURASI ===
 POSTED_FILE = "posted.json"
 MAX_HISTORY = 1000
 MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
-POST_DELAY_SECONDS = int(os.environ.get("POST_DELAY_SECONDS", "300"))  # 300 detik = 5 menit
+POST_DELAY_SECONDS = int(os.environ.get("POST_DELAY_SECONDS", "0"))
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
 MAX_THREADS_CHARS = 500  # Batas resmi Threads
 MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
 MIN_IMAGE_WIDTH = 300
 
-# === KONFIGURASI FACEBOOK PAGE & THREADS ===
+# === KONFIGURASI FACEBOOK PAGE & THREADS RESMI META ===
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "").strip()
 FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
-THREADS_USERNAME = os.environ.get("THREADS_USERNAME", "").strip()
-THREADS_PASSWORD = os.environ.get("THREADS_PASSWORD", "").strip()
-THREADS_TOKEN_PATH = "threads_token.json"
+THREADS_USER_ID = os.environ.get("THREADS_USER_ID", "").strip()
+THREADS_ACCESS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
@@ -94,7 +82,6 @@ IMAGE_HEADERS = {
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# "amp" dihapus karena sering memblokir URL valid (timestamp, tampak, sampai, dll.)
 IMAGE_SKIP_TOKENS = (
     "logo",
     "favicon",
@@ -145,24 +132,6 @@ def sanitize_text(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
-def fetch_article_html(url):
-    # Lewati link redirect Google News agar tidak kena 429
-    if "news.google.com/rss/articles" in url or "google.com/sorry" in url:
-        print(f"[Skip HTML] Link redirect Google, langsung pakai data RSS: {url}")
-        return ""
-
-    try:
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        if r.status_code == 429:
-            print(f"[Skip HTML] Kena rate-limit 429 dari web: {url}")
-            return ""
-        r.raise_for_status()
-        return r.text
-    except Exception as e:
-        print(f"[HTML] Gagal mengambil {url}: {e}")
-        return ""
-
-
 def resolve_google_news_url(url: str) -> str:
     """Ubah URL redirect Google News RSS menjadi URL artikel asli."""
     parsed = urlparse(url or "")
@@ -182,7 +151,6 @@ def resolve_google_news_url(url: str) -> str:
     else:
         print("[URL] Peringatan: 'googlenewsdecoder' belum terpasang.", flush=True)
 
-    # Fallback ringan untuk path /rss/articles/<base64>
     match = re.search(r"/articles/([A-Za-z0-9\-_]+)", parsed.path)
     if match:
         token = match.group(1)
@@ -382,7 +350,6 @@ def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, st
                 elif im.mode != "RGB":
                     im = im.convert("RGB")
 
-                # Perkecil jika terlalu lebar
                 if width > 1600:
                     new_h = max(1, int(height * (1600 / width)))
                     im = im.resize((1600, new_h), Image.Resampling.LANCZOS)
@@ -409,24 +376,23 @@ def _prepare_image_bytes(img_bytes: bytes, content_type: str) -> tuple[bytes, st
 
 def fetch_article_image(
     html_text: str, final_url: str, title: str = "", timeout: int = 12
-) -> tuple[bytes, str, int, int] | None:
-    """Ambil gambar utama artikel (og:image -> JSON-LD -> <img> artikel)."""
+) -> tuple[tuple[bytes, str, int, int] | None, str | None]:
+    """Ambil gambar utama artikel & URL publiknya (og:image -> JSON-LD -> <img> artikel)."""
     if not html_text:
         print("[IMG] HTML kosong.", flush=True)
-        return None
+        return None, None
     if "news.google.com" in urlparse(final_url).netloc:
         print(f"[IMG] Masih di domain Google News, tidak bisa ambil gambar: {final_url}", flush=True)
-        return None
+        return None, None
 
     try:
         soup = BeautifulSoup(html_text, "html.parser")
     except Exception as exc:
         print(f"[IMG] Gagal parse HTML: {exc}", flush=True)
-        return None
+        return None, None
 
     candidates: list[tuple[int, str]] = []
 
-    # 1. Prioritas tertinggi: meta og:image / twitter:image
     meta_specs = [
         ("property", "og:image:secure_url", 130),
         ("property", "og:image", 125),
@@ -441,13 +407,11 @@ def fetch_article_image(
             if not _is_noisy_image_url(abs_url):
                 candidates.append((base_score, abs_url))
 
-    # 2. Prioritas kedua: JSON-LD NewsArticle.image
     for idx, raw_url in enumerate(_extract_json_ld_images(soup)[:5]):
         abs_url = urljoin(final_url, raw_url)
         if not _is_noisy_image_url(abs_url):
             candidates.append((110 - idx, abs_url))
 
-    # 3. Prioritas ketiga: <picture><source> & <img> di dalam konten artikel
     container = find_article_container(soup)
     for source_tag in container.find_all("source")[:6]:
         if source_tag.find_parent(["aside", "nav", "footer", "header"]):
@@ -484,7 +448,7 @@ def fetch_article_image(
 
     if not candidates:
         print(f"[IMG] Tidak ada kandidat gambar di {final_url}", flush=True)
-        return None
+        return None, None
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     seen_urls: set[str] = set()
@@ -501,10 +465,10 @@ def fetch_article_image(
         prepared = _prepare_image_bytes(raw_bytes, content_type)
         if prepared is not None:
             print(f"[IMG] Berhasil ambil gambar: {img_url}", flush=True)
-            return prepared
+            return prepared, img_url
 
     print(f"[IMG] Semua kandidat gambar gagal diunduh/divalidasi untuk {final_url}", flush=True)
-    return None
+    return None, None
 
 
 def parse_pub_timestamp(entry: dict) -> float | None:
@@ -764,37 +728,15 @@ def post_to_facebook_page(
         print(f"[FB] Gagal kirim ke Facebook Page ({news['title'][:50]}): {exc}", flush=True)
 
 
-async def _post_threads_async(
-    caption: str,
-    image_path: str | None = None,
-) -> None:
-    api = ThreadsAPI()
-    try:
-        await api.login(
-            username=THREADS_USERNAME,
-            password=THREADS_PASSWORD,
-            cached_token_path=THREADS_TOKEN_PATH,
-        )
-        if image_path and os.path.exists(image_path):
-            await api.post(caption=caption, image_path=image_path)
-        else:
-            await api.post(caption=caption)
-    finally:
-        await api.close_gracefully()
-
-
 def post_to_threads(
     news: dict,
     target_url: str,
     body_paragraph: str,
-    image_data: tuple[bytes, str, int, int] | None,
+    image_url: str | None = None,
 ) -> None:
-    """Posting berita ke Threads via library unofficial GitHub."""
-    if ThreadsAPI is None:
-        print("[THREADS] Skip: library 'threads-api' belum terpasang.", flush=True)
-        return
-    if not THREADS_USERNAME or not THREADS_PASSWORD:
-        print("[THREADS] Skip: THREADS_USERNAME atau THREADS_PASSWORD belum diset.", flush=True)
+    """Posting berita ke Threads via API resmi Meta (2-step container publish)."""
+    if not THREADS_USER_ID or not THREADS_ACCESS_TOKEN:
+        print("[THREADS] Skip: THREADS_USER_ID atau THREADS_ACCESS_TOKEN belum diset.", flush=True)
         return
 
     link_suffix = f"\n\nBaca berita: {target_url}"
@@ -802,24 +744,62 @@ def post_to_threads(
     body_text = trim_to_grapheme_limit(sanitize_text(body_paragraph), max_body)
     caption = f"{body_text}{link_suffix}"
 
-    temp_image_path = None
-    try:
-        if image_data:
-            img_bytes, _mime, _w, _h = image_data
-            temp_image_path = "temp_threads_img.jpg"
-            with open(temp_image_path, "wb") as f:
-                f.write(img_bytes)
+    base_url = f"https://graph.threads.net/v1.0/{THREADS_USER_ID}"
+    use_image = bool(image_url and image_url.startswith("https://"))
 
-        asyncio.run(_post_threads_async(caption, temp_image_path))
-        print(f"[THREADS] Terkirim | Judul: {news['title'][:50]}", flush=True)
+    try:
+        # Langkah 1: Buat media container
+        payload = {
+            "media_type": "IMAGE" if use_image else "TEXT",
+            "text": caption,
+            "access_token": THREADS_ACCESS_TOKEN,
+        }
+        if use_image:
+            payload["image_url"] = image_url
+
+        create_res = requests.post(f"{base_url}/threads", data=payload, timeout=30)
+
+        # Fallback ke TEXT jika URL gambar ditolak server Meta
+        if use_image and not create_res.ok:
+            print(
+                f"[THREADS] Gambar ditolak ({create_res.text[:120]}), mencoba ulang sebagai TEXT...",
+                flush=True,
+            )
+            create_res = requests.post(
+                f"{base_url}/threads",
+                data={
+                    "media_type": "TEXT",
+                    "text": caption,
+                    "access_token": THREADS_ACCESS_TOKEN,
+                },
+                timeout=30,
+            )
+
+        create_res.raise_for_status()
+        creation_id = create_res.json().get("id")
+        if not creation_id:
+            raise RuntimeError(f"Tidak mendapat creation_id: {create_res.text}")
+
+        # Beri jeda singkat agar server Meta selesai memproses container
+        time.sleep(3)
+
+        # Langkah 2: Publish container
+        pub_res = requests.post(
+            f"{base_url}/threads_publish",
+            data={
+                "creation_id": creation_id,
+                "access_token": THREADS_ACCESS_TOKEN,
+            },
+            timeout=30,
+        )
+        pub_res.raise_for_status()
+        thread_id = pub_res.json().get("id")
+        print(
+            f"[THREADS] Terkirim | ID: {thread_id} | Media: {'IMAGE' if use_image else 'TEXT'}",
+            flush=True,
+        )
     except Exception as exc:
         print(f"[THREADS] Gagal kirim ({news['title'][:50]}): {exc}", flush=True)
-    finally:
-        if temp_image_path and os.path.exists(temp_image_path):
-            try:
-                os.remove(temp_image_path)
-            except Exception:
-                pass
 
 
 def main() -> None:
@@ -847,7 +827,7 @@ def main() -> None:
         if not paragraph:
             paragraph = news["snippet"] or news["title"]
 
-        image_data = fetch_article_image(html_text, final_url, title=news["title"])
+        image_data, image_url = fetch_article_image(html_text, final_url, title=news["title"])
         target_url = final_url if "news.google.com" not in urlparse(final_url).netloc else news["url"]
 
         try:
@@ -857,18 +837,17 @@ def main() -> None:
             print(f"Gagal kirim item ({news['title'][:60]}): {exc}", flush=True)
             continue
 
-        # Cross-post ke Facebook Page & Threads (tidak menggagalkan Bluesky jika error)
+        # Cross-post ke Facebook Page & Threads resmi Meta
         post_to_facebook_page(news, target_url, paragraph, image_data)
-        post_to_threads(news, target_url, paragraph, image_data)
+        post_to_threads(news, target_url, paragraph, image_url)
 
         posted_list.extend(news["keys"])
         posted_set.update(news["keys"])
         posted_count += 1
 
-        # Beri jeda 5 menit sebelum posting berikutnya (kecuali di berita terakhir)
         if idx < len(batch) - 1 and POST_DELAY_SECONDS > 0:
             print(
-                f"Menunggu {POST_DELAY_SECONDS} detik ({POST_DELAY_SECONDS // 60} menit) sebelum posting berikutnya...",
+                f"Menunggu {POST_DELAY_SECONDS} detik sebelum posting berikutnya...",
                 flush=True,
             )
             time.sleep(POST_DELAY_SECONDS)
