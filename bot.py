@@ -736,7 +736,7 @@ def post_to_facebook_page(
 
   body_text = sanitize_text(body_paragraph)
   caption = f"{body_text}\n\nBaca berita: {target_url}"
-
+  print(f"[FB DEBUG] ID={FB_PAGE_ID} | TOKEN_PREFIX={FB_PAGE_TOKEN[:12]}... | LEN={len(FB_PAGE_TOKEN)}", flush=True)
   try:
     if image_data:
       img_bytes, mime, _w, _h = image_data
