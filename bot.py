@@ -33,15 +33,12 @@ MAX_AGE_MINUTES = float(os.environ.get("MAX_AGE_MINUTES", "60"))
 MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
 POST_DELAY_SECONDS = int(os.environ.get("POST_DELAY_SECONDS", "0"))
 MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
-MAX_THREADS_CHARS = 500  # Batas resmi Threads
 MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
 MIN_IMAGE_WIDTH = 300
 
 # === KONFIGURASI FACEBOOK PAGE & THREADS RESMI META ===
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "").strip()
 FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
-THREADS_USER_ID = os.environ.get("THREADS_USER_ID", "").strip()
-THREADS_ACCESS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
 
 RSS_FEEDS = [
     # 1. Kekerasan & Nyawa
