@@ -36,7 +36,7 @@ MAX_BLUESKY_CHARS = 300  # Batas resmi Bluesky (grapheme)
 MAX_IMAGE_BYTES = 950_000  # Aman di bawah batas blob Bluesky (1MB)
 MIN_IMAGE_WIDTH = 300
 
-# === KONFIGURASI FACEBOOK PAGE & THREADS RESMI META ===
+# === KONFIGURASI FACEBOOK PAGE RESMI META ===
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "").strip()
 FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
 
@@ -399,24 +399,24 @@ def _prepare_image_bytes(
 
 def fetch_article_image(
     html_text: str, final_url: str, title: str = "", timeout: int = 12
-) -> tuple[tuple[bytes, str, int, int] | None, str | None]:
-  """Ambil gambar utama artikel & URL publiknya (og:image -> JSON-LD -> <img> artikel)."""
+) -> tuple[bytes, str, int, int] | None:
+  """Ambil gambar utama artikel (og:image -> JSON-LD -> <img> artikel)."""
   if not html_text:
     print("[IMG] HTML kosong.", flush=True)
-    return None, None
+    return None
   if "news.google.com" in urlparse(final_url).netloc:
     print(
         f"[IMG] Masih di domain Google News, tidak bisa ambil gambar:"
         f" {final_url}",
         flush=True,
     )
-    return None, None
+    return None
 
   try:
     soup = BeautifulSoup(html_text, "html.parser")
   except Exception as exc:
     print(f"[IMG] Gagal parse HTML: {exc}", flush=True)
-    return None, None
+    return None
 
   candidates: list[tuple[int, str]] = []
 
@@ -477,7 +477,7 @@ def fetch_article_image(
 
   if not candidates:
     print(f"[IMG] Tidak ada kandidat gambar di {final_url}", flush=True)
-    return None, None
+    return None
 
   candidates.sort(key=lambda item: item[0], reverse=True)
   seen_urls: set[str] = set()
@@ -494,13 +494,13 @@ def fetch_article_image(
     prepared = _prepare_image_bytes(raw_bytes, content_type)
     if prepared is not None:
       print(f"[IMG] Berhasil ambil gambar: {img_url}", flush=True)
-      return prepared, img_url
+      return prepared
 
   print(
       f"[IMG] Semua kandidat gambar gagal diunduh/divalidasi untuk {final_url}",
       flush=True,
   )
-  return None, None
+  return None
 
 
 def parse_pub_timestamp(entry: dict) -> float | None:
@@ -733,7 +733,11 @@ def post_to_facebook_page(
 
   body_text = sanitize_text(body_paragraph)
   caption = f"{body_text}\n\nBaca berita: {target_url}"
-  print(f"[FB DEBUG] ID={FB_PAGE_ID} | TOKEN_PREFIX={FB_PAGE_TOKEN[:12]}... | LEN={len(FB_PAGE_TOKEN)}", flush=True)
+  print(
+      f"[FB DEBUG] ID={FB_PAGE_ID} | TOKEN_PREFIX={FB_PAGE_TOKEN[:12]}... |"
+      f" LEN={len(FB_PAGE_TOKEN)}",
+      flush=True,
+  )
   try:
     if image_data:
       img_bytes, mime, _w, _h = image_data
@@ -777,99 +781,6 @@ def post_to_facebook_page(
     )
 
 
-def post_to_threads(
-    news: dict,
-    target_url: str,
-    body_paragraph: str,
-    image_url: str | None = None,
-) -> None:
-  """Posting berita ke Threads via API resmi Meta (2-step container publish)."""
-  if not THREADS_USER_ID or not THREADS_ACCESS_TOKEN:
-    print(
-        "[THREADS] Skip: THREADS_USER_ID atau THREADS_ACCESS_TOKEN belum"
-        " diset.",
-        flush=True,
-    )
-    return
-
-  link_suffix = f"\n\nBaca berita: {target_url}"
-  max_body = max(20, MAX_THREADS_CHARS - len(link_suffix))
-  body_text = trim_to_grapheme_limit(sanitize_text(body_paragraph), max_body)
-  caption = f"{body_text}{link_suffix}"
-
-  base_url = f"https://graph.threads.net/v1.0/{THREADS_USER_ID}"
-  use_image = bool(image_url and image_url.startswith("https://"))
-
-  try:
-    # Langkah 1: Buat media container
-    payload = {
-        "media_type": "IMAGE" if use_image else "TEXT",
-        "text": caption,
-        "access_token": THREADS_ACCESS_TOKEN,
-    }
-    if use_image:
-      payload["image_url"] = image_url
-
-    create_res = requests.post(f"{base_url}/threads", data=payload, timeout=30)
-
-    # Fallback ke TEXT jika URL gambar ditolak server Meta
-    if use_image and not create_res.ok:
-      print(
-          f"[THREADS] Gambar ditolak ({create_res.text[:120]}), mencoba ulang"
-          " sebagai TEXT...",
-          flush=True,
-      )
-      create_res = requests.post(
-          f"{base_url}/threads",
-          data={
-              "media_type": "TEXT",
-              "text": caption,
-              "access_token": THREADS_ACCESS_TOKEN,
-          },
-          timeout=30,
-      )
-
-    if not create_res.ok:
-      print(
-          f"[THREADS DEBUG] Create Status={create_res.status_code} |"
-          f" Response={create_res.text}",
-          flush=True,
-      )
-
-    create_res.raise_for_status()
-    creation_id = create_res.json().get("id")
-    if not creation_id:
-      raise RuntimeError(f"Tidak mendapat creation_id: {create_res.text}")
-
-    # Beri jeda singkat agar server Meta selesai memproses container
-    time.sleep(3)
-
-    # Langkah 2: Publish container
-    pub_res = requests.post(
-        f"{base_url}/threads_publish",
-        data={
-            "creation_id": creation_id,
-            "access_token": THREADS_ACCESS_TOKEN,
-        },
-        timeout=30,
-    )
-    if not pub_res.ok:
-      print(
-          f"[THREADS DEBUG] Publish Status={pub_res.status_code} |"
-          f" Response={pub_res.text}",
-          flush=True,
-      )
-    pub_res.raise_for_status()
-    thread_id = pub_res.json().get("id")
-    print(
-        f"[THREADS] Terkirim | ID: {thread_id} | Media:"
-        f" {'IMAGE' if use_image else 'TEXT'}",
-        flush=True,
-    )
-  except Exception as exc:
-    print(f"[THREADS] Gagal kirim ({news['title'][:50]}): {exc}", flush=True)
-
-
 def main() -> None:
   print("START bot.py", flush=True)
   posted_list = load_posted()
@@ -895,7 +806,7 @@ def main() -> None:
     if not paragraph:
       paragraph = news["snippet"] or news["title"]
 
-    image_data, image_url = fetch_article_image(
+    image_data = fetch_article_image(
         html_text, final_url, title=news["title"]
     )
     target_url = (
@@ -911,9 +822,8 @@ def main() -> None:
       print(f"Gagal kirim item ({news['title'][:60]}): {exc}", flush=True)
       continue
 
-    # Cross-post ke Facebook Page & Threads resmi Meta
+    # Cross-post ke Facebook Page resmi Meta
     post_to_facebook_page(news, target_url, paragraph, image_data)
-    post_to_threads(news, target_url, paragraph, image_url)
 
     posted_list.extend(news["keys"])
     posted_set.update(news["keys"])
